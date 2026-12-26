@@ -79,3 +79,7 @@ python -m research.evaluate DATA_DIR --continuous crypto_fx
 ## Credits
 
 The efficiency ratio and adaptive moving average follow Perry J. Kaufman's published work. TradingView and Pine Script are trademarks of TradingView, Inc. This project is independent and not endorsed by TradingView.
+
+## Licence
+
+[MIT](LICENSE), © 2026 Jash Sodha.
