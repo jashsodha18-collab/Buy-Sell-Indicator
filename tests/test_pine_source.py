@@ -1,0 +1,42 @@
+"""Checks on the Pine source text. They do not compile or run Pine."""
+import pathlib, re, unittest
+from research.engine import P0
+from tools.check_pine import check
+
+SRC = (pathlib.Path(__file__).resolve().parent.parent/"pine"/"ApexCE_Universal15m.pine").read_text(encoding="utf-8")
+CODE = "\n".join(l for l in SRC.split("\n") if not l.lstrip().startswith("//"))
+
+
+class PineSource(unittest.TestCase):
+    def test_static_checks(self): self.assertEqual(check(SRC), [])
+    def test_version_on_first_line(self): self.assertTrue(SRC.startswith("//@version=6\n"))
+
+    def test_signals_require_a_closed_bar(self):
+        self.assertRegex(CODE, r"confirmed = barstate\.isconfirmed")
+        self.assertRegex(CODE, r"buySignal\s*= buyRaw\s+and confirmed")
+        self.assertRegex(CODE, r"sellSignal\s*= sellRaw and confirmed")
+
+    def test_htf_uses_only_closed_bars(self):
+        self.assertEqual(CODE.count("request.security("), 1)
+        self.assertIn("[e1[1], e2[1], rr[1], close[1]]", CODE)
+        self.assertIn("f_htfBundle(), lookahead = barmerge.lookahead_on", CODE)
+
+    def test_indicator_only(self): self.assertNotRegex(CODE, r"\bstrategy\s*[.(]")
+
+    def test_mirror_defaults_match_pine_inputs(self):
+        found = {m[0]: m[1] for m in re.findall(r"^(\w+)\s*= input\.\w+\((true|false|[\d.]+)", CODE, re.M)}
+        names = [k for k in P0 if k in found]
+        self.assertGreater(len(names), 40)
+        for k in names:
+            want = {"true": True, "false": False}.get(found[k])
+            self.assertEqual(P0[k], float(found[k]) if want is None else want, k)
+        rr = lambda p: tuple(float(found[p+str(i)]) for i in range(1, 5))
+        self.assertEqual((P0["rrR"], P0["rrT"]), (rr("rrR"), rr("rrT")))
+
+    def test_mirror_uses_balanced_preset(self):
+        for k in ("scoreThr", "coolBars", "pivLen", "rvolMin", "minEdge", "gateCdl", "gateMom"):
+            m = re.search(rf'^{k}\s*=.*?preset == "Balanced" \? ([\d.]+)', CODE, re.M)
+            self.assertEqual(P0[k], float(m[1]), k)
+
+
+if __name__ == "__main__": unittest.main()
