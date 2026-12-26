@@ -1,0 +1,916 @@
+//@version=6
+// ════════════════════════════════════════════════════════════════════════════════
+//  APEX CONFLUENCE ENGINE — universal session build (ACE-U15)
+//
+//  A closed-bar confluence indicator: trend, market structure, momentum, candle,
+//  higher-timeframe and volume sub-scores are weighted into a 0-100 score, then
+//  gated by session, volatility, pullback and structure-freshness rules.
+//
+//  READ THIS FIRST
+//  - Research and education only. Not investment advice, not a validated trading
+//    system, and no win rate or profit is claimed.
+//  - Testing found no trading edge: the score did not separate winning signals
+//    from losing ones, and assumed trading costs made the average negative.
+//  - The offline tests used a Python version of this logic that has not been
+//    compared with this script signal by signal.
+//  - "Universal" means the session logic is portable across exchanges. It does
+//    not mean the signals are accurate on them.
+//
+//  WHEN A SIGNAL CONFIRMS
+//  - BUY / SELL markers, labels, levels and alerts require barstate.isconfirmed,
+//    so they appear when the bar closes, never during it.
+//  - Higher-timeframe values come from the last CLOSED higher-timeframe bar.
+//  - Pivots are used only after they are confirmed.
+//  - The session-close marker and alert are different: they depend on the
+//    exchange calendar and can fire when the final bar of the session OPENS.
+//  - The dashboard is live and can change while a bar is forming.
+//
+//  The FIX-A ... FIX-O tags below mark defect repairs made during development.
+//  Test method, results and known limits: docs/RESULTS.md in the project repo.
+//
+//  Credits: efficiency ratio and adaptive moving average after Perry J. Kaufman.
+// ════════════════════════════════════════════════════════════════════════════════
+
+indicator("Apex CE — Universal 15m", "ACE-U15", overlay = true,
+     max_labels_count = 500, max_lines_count = 500, max_boxes_count = 500)
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 1 — INPUTS
+// ════════════════════════════════════════════════════════════════════════════════
+
+gP = "① Preset"
+preset = input.string("Balanced", "Operating preset",
+     options = ["Conservative", "Balanced", "Aggressive", "Custom"], group = gP,
+     tooltip = "Conservative = fewer, higher-conviction signals.\nAggressive = earlier entries, more noise.")
+cThr  = input.int(64,     "Custom · score threshold",         minval = 30, maxval = 95, group = gP)
+cCool = input.int(8,      "Custom · min bars between signals", minval = 1, maxval = 50, group = gP)
+cPiv  = input.int(6,      "Custom · swing pivot strength",     minval = 2, maxval = 25, group = gP)
+cRvol = input.float(1.15, "Custom · min relative volume",      minval = 0.5, step = 0.05, group = gP)
+
+scoreThr = preset == "Conservative" ? 74   : preset == "Balanced" ? 64   : preset == "Aggressive" ? 55   : cThr
+coolBars = preset == "Conservative" ? 14   : preset == "Balanced" ? 8    : preset == "Aggressive" ? 4    : cCool
+pivLen   = preset == "Conservative" ? 8    : preset == "Balanced" ? 6    : preset == "Aggressive" ? 4    : cPiv
+rvolMin  = preset == "Conservative" ? 1.35 : preset == "Balanced" ? 1.15 : preset == "Aggressive" ? 1.00 : cRvol
+minEdge  = preset == "Conservative" ? 14.0 : preset == "Balanced" ? 10.0 : preset == "Aggressive" ? 6.0  : 10.0
+gateCdl  = preset == "Conservative" ? 0.55 : preset == "Balanced" ? 0.45 : preset == "Aggressive" ? 0.32 : 0.45
+gateMom  = preset == "Conservative" ? 0.50 : preset == "Balanced" ? 0.40 : preset == "Aggressive" ? 0.28 : 0.40
+
+// ── Session control — FIX-N: now derived from the SYMBOL, not from an IST clock ─
+gSess = "② Session model (auto-detects the exchange)"
+sessMode = input.string("Auto", "Session model", group = gSess,
+     options = ["Auto", "Force regular session", "Force continuous (24/7)"],
+     tooltip = "Auto: uses the symbol's own regular trading session for stocks, funds, indices and futures; continuous for crypto and forex. If a symbol's type does not disclose its hours (an index CFD, say), the session cutoff and the forced flatten switch themselves off once the learned session length is seen to span the whole day — so Auto is usually right without help.\n\nNothing here is tied to a particular exchange. NSE, NYSE, NASDAQ, LSE, XETRA, TSE, HKEX, ASX and the rest all work from the exchange calendar TradingView already holds for the symbol, including lunch breaks and half-days.\n\nUse the Force options only if you disagree with what Auto picked.")
+skipOpenBars = input.int(0, "Skip first N bars of each session", minval = 0, maxval = 20, group = gSess,
+     tooltip = "The opening auction and the first prints are often unrepresentative. 0 = no skip. This is a BAR COUNT, so it means the same thing on any timeframe and any exchange.")
+cutoffBars   = input.int(4, "No NEW entries in the final N bars of the session", minval = 0, maxval = 40, group = gSess,
+     tooltip = "Gives a position room to resolve before the close. Session LENGTH is learned from the previous COMPLETED session on this symbol, so it adapts to a half-day, an early close or a different exchange automatically — and uses no future data.")
+flatAtEnd    = input.bool(true, "Flatten on the last bar of the session", group = gSess,
+     tooltip = "Marks every position flat at the session close so no overnight gap risk is carried. Automatically inert on continuous symbols, which have no close.\n\nOn an illiquid symbol the exchange's final bar sometimes never prints, in which case TradingView's last-bar-of-session flag never fires; a learned bar-count backstop catches that case so a position cannot be carried overnight by accident.")
+warnTF       = input.bool(true, "Warn if chart timeframe is not 15-minute", group = gSess,
+     tooltip = "The validation work behind this script was done on 15-minute bars. The logic is timeframe-agnostic but its measured behaviour is not.")
+
+gW = "③ Scoring weights"
+wTrend  = input.float(20, "Trend",            minval = 0, maxval = 50, group = gW)
+wStruct = input.float(20, "Market structure", minval = 0, maxval = 50, group = gW)
+wMom    = input.float(18, "Momentum",         minval = 0, maxval = 50, group = gW)
+wCandle = input.float(17, "Candle / price action", minval = 0, maxval = 50, group = gW)
+wHtf    = input.float(15, "Higher timeframe", minval = 0, maxval = 50, group = gW)
+wVol    = input.float(10, "Volume",           minval = 0, maxval = 50, group = gW,
+     tooltip = "Dropped from weight AND denominator on symbols without usable volume.")
+
+gT = "④ Trend engine"
+fastLen  = input.int(21,  "EMA fast",      minval = 2,  group = gT)
+slowLen  = input.int(50,  "EMA slow",      minval = 3,  group = gT)
+baseLen  = input.int(200, "EMA baseline",  minval = 10, group = gT)
+slopeLen = input.int(5,   "Slope lookback", minval = 1, group = gT)
+slopeRef = input.float(0.45, "Slope reference (ATR units)", minval = 0.05, step = 0.05, group = gT)
+erLen    = input.int(14,  "Efficiency-ratio length", minval = 3, group = gT)
+
+gH = "⑤ Higher timeframe"
+htfRes   = input.timeframe("60", "Higher timeframe", group = gH,
+     tooltip = "FIX-B: fixed at 60 minutes for a 15m chart. TradingView aligns the higher timeframe to the symbol's own exchange session automatically, which the old auto-ladder did not — so the first hourly bucket opens with the session on every venue.")
+htfFastL = input.int(21, "HTF EMA fast", minval = 2, group = gH)
+htfSlowL = input.int(50, "HTF EMA slow", minval = 3, group = gH)
+htfRsiL  = input.int(14, "HTF RSI",      minval = 2, group = gH)
+allowCtr = input.bool(true, "Allow countertrend entries after confirmed CHoCH", group = gH)
+
+gM = "⑥ Momentum"
+rsiLen    = input.int(14, "RSI length", minval = 2, group = gM)
+rsiSlopeL = input.int(3,  "RSI slope lookback", minval = 1, group = gM)
+macdF     = input.int(12, "MACD fast", minval = 2, group = gM)
+macdS     = input.int(26, "MACD slow", minval = 3, group = gM)
+macdSig   = input.int(9,  "MACD signal", minval = 1, group = gM)
+dispLen   = input.int(5,  "Displacement lookback", minval = 1, group = gM)
+dispRef   = input.float(1.0, "Displacement reference (ATR)", minval = 0.1, step = 0.1, group = gM)
+rsiHot    = input.float(78, "Bull exhaustion RSI", minval = 55, maxval = 95, group = gM)
+rsiCold   = input.float(22, "Bear exhaustion RSI", minval = 5,  maxval = 45, group = gM)
+
+gV = "⑦ Volatility"
+atrLen    = input.int(14,  "ATR length", minval = 2, group = gV)
+volRegLen = input.int(100, "Volatility regime lookback", minval = 20, group = gV)
+chaosMult = input.float(1.90, "Elevated-volatility ratio (penalty)", minval = 1.1, step = 0.05, group = gV)
+hardChaos = input.float(2.60, "Chaotic ratio (hard block)", minval = 1.5, step = 0.05, group = gV)
+quietMult = input.float(0.72, "Dead-market ratio", minval = 0.2, step = 0.02, group = gV)
+erMin     = input.float(0.22, "Minimum efficiency ratio", minval = 0.02, maxval = 0.9, step = 0.01, group = gV)
+
+gQ = "⑧ Quality filter (experimental, OFF by default)"
+useQual  = input.bool(false, "Require efficient, non-expanding conditions", group = gQ,
+     tooltip = "ER >= 0.30 and volRatio <= 1.00.\n\nExperimental. It was the best of 36 settings tried on one short sample, it did not survive a multiple-comparison correction, and it lost money after costs in every fold. It ships OFF. Enable it to study the behaviour, not because it works.")
+qualErMin = input.float(0.30, "  ER floor",        minval = 0.0, maxval = 0.9, step = 0.05, group = gQ)
+qualVolMx = input.float(1.00, "  volRatio ceiling", minval = 0.5, maxval = 3.0, step = 0.05, group = gQ)
+
+gC = "⑨ Candle / price action"
+bodyMin  = input.float(0.50, "Min body-to-range ratio", minval = 0.1, maxval = 0.95, step = 0.05, group = gC)
+dispAtr  = input.float(0.55, "Momentum candle body (ATR)", minval = 0.1, step = 0.05, group = gC)
+wickMult = input.float(1.40, "Rejection wick vs body", minval = 0.5, step = 0.1, group = gC)
+pullAtr  = input.float(0.80, "Required pullback before entry (ATR)", minval = 0.0, step = 0.1, group = gC)
+pullLook = input.int(12, "Pullback lookback", minval = 3, group = gC)
+
+gVo = "⑩ Volume"
+volLen = input.int(20, "Relative-volume baseline", minval = 5, group = gVo)
+
+gL = "⑪ Liquidity / false breakout"
+sweepLen = input.int(20, "Sweep lookback", minval = 5, group = gL)
+useVeto  = input.bool(true, "Veto on opposing failed breakout", group = gL)
+chochWin = input.int(20, "CHoCH freshness (bars)", minval = 2, group = gL)
+
+gR = "⑫ Risk"
+swingLook  = input.int(10, "Structural lookback for stop (bars)", minval = 3, maxval = 50, group = gR,
+     tooltip = "FIX-C: the stop references the lowest low / highest high of this many CLOSED bars. Current at entry, unlike a confirmed pivot which is 90 minutes stale on 15m.")
+slBuf      = input.float(0.25, "Volatility buffer beyond structure (ATR)", minval = 0.0, step = 0.05, group = gR)
+minRiskAtr = input.float(0.60, "Minimum risk (ATR)", minval = 0.1, step = 0.05, group = gR)
+maxRiskAtr = input.float(3.00, "Maximum risk (ATR)", minval = 0.5, step = 0.1, group = gR)
+rrR1 = input.float(1.0, "Range profile · RR 1", minval = 0.2, step = 0.1, group = gR)
+rrR2 = input.float(1.5, "Range profile · RR 2", minval = 0.2, step = 0.1, group = gR)
+rrR3 = input.float(2.0, "Range profile · RR 3", minval = 0.2, step = 0.1, group = gR)
+rrR4 = input.float(3.0, "Range profile · RR 4", minval = 0.2, step = 0.1, group = gR)
+rrT1 = input.float(1.0, "Trend profile · RR 1", minval = 0.2, step = 0.1, group = gR)
+rrT2 = input.float(2.0, "Trend profile · RR 2", minval = 0.2, step = 0.1, group = gR)
+rrT3 = input.float(3.0, "Trend profile · RR 3", minval = 0.2, step = 0.1, group = gR)
+rrT4 = input.float(4.0, "Trend profile · RR 4", minval = 0.2, step = 0.1, group = gR)
+
+gD = "⑬ Display"
+showLevels = input.bool(true,  "Entry / SL / TP lines", group = gD)
+levelLen   = input.int(20, "Level projection (bars)", minval = 5, maxval = 100, group = gD)
+maxSetups  = input.int(3,  "Setups kept on chart", minval = 1, maxval = 12, group = gD)
+showLabels = input.bool(true,  "Signal labels", group = gD)
+// FIX-M: this used to default ON and read "Confidence %". The number is not a
+// confidence and not a probability: in testing it did not rank outcomes. It now
+// defaults OFF and prints as a bare score with no "%".
+showScore  = input.bool(false, "Show raw confluence score on label (NOT a probability)", group = gD,
+     tooltip = "This is the weighted sum of the six sub-scores out of 100. It is the SELECTION rule, not a forecast. In testing it did not separate winners from losers, so an 85 is not more likely to work than a 65.")
+showMAs    = input.bool(false, "Trend MAs", group = gD)
+showStruct = input.bool(false, "Structure levels", group = gD)
+showSessBg = input.bool(false, "Shade the tradable window", group = gD)
+showTable  = input.bool(true,  "Dashboard", group = gD)
+tblPos     = input.string("Top right", "Dashboard position",
+     options = ["Top right", "Middle right", "Bottom right", "Top left", "Bottom left"], group = gD)
+colBull    = input.color(#089981, "Bullish", group = gD, inline = "col")
+colBear    = input.color(#f23645, "Bearish", group = gD, inline = "col")
+colNeut    = input.color(#787b86, "Neutral", group = gD, inline = "col")
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 2 — HELPERS
+// ════════════════════════════════════════════════════════════════════════════════
+
+f_c01(x) => math.max(0.0, math.min(1.0, x))
+f_ramp(x, lo, hi) => hi <= lo ? (x >= hi ? 1.0 : 0.0) : f_c01((x - lo) / (hi - lo))
+f_er(src, len) =>
+    path = math.sum(math.abs(src - src[1]), len)
+    path > 0 ? math.abs(src - src[len]) / path : 0.0
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 3 — UNIVERSAL SESSION CLOCK  (FIX-E, generalised by FIX-N)
+// All session logic derives from the exchange calendar TradingView already holds
+// for the symbol, plus bar counts. Both are fixed once the bar opens and never
+// revised, so none of this can repaint.
+// ════════════════════════════════════════════════════════════════════════════════
+
+// ── FIX-N  THE SESSION MODEL WAS HARD-CODED TO ONE EXCHANGE ──────────────────
+// Everything else in this script is normalised by ATR and is therefore already
+// instrument-independent. The session clock was not. It read, literally:
+//
+//     inNSE  = not na(time(timeframe.period, "0915-1530", "Asia/Kolkata"))
+//     atSqOff = istMin >= sqOffHH * 60 + sqOffMM          // an IST wall clock
+//
+// On any symbol that is not NSE cash that is simply the wrong calendar, and it
+// fails in three ways that all mis-price risk rather than merely mis-labelling:
+//   1. 09:15–15:30 IST is 23:45–06:00 in New York, so on a US stock the "session"
+//      covered no regular trading hours at all and FIX-A's gap handling fired in
+//      the middle of the day instead of at the open;
+//   2. the square-off clock invented an exit at an arbitrary intraday moment;
+//   3. FIX-A's session-open true range (high-low instead of a true range against
+//      the prior close) fired on the wrong bar, which both understates the true
+//      range on a mid-session bar and leaves the REAL overnight gap priced as
+//      15-minute volatility — directly mis-sizing every stop and target.
+//
+// The repair uses the symbol's own session rather than any clock this script
+// chooses. session.ismarket is true exactly during the symbol's regular trading
+// hours on whatever exchange it lists on, and is true continuously on symbols
+// that have no session. Nothing below names an exchange, a timezone or an hour.
+// FIX-O, third part. Only the two types that are always continuous are matched
+// here. Other syminfo.type values can also be round-the-clock ("spot" and "swap"
+// crypto tickers, for example); those run in session mode and are handled by
+// roundClock below, once one full session has been observed.
+isCont   = syminfo.type == "crypto" or syminfo.type == "forex"
+useSess  = sessMode == "Force regular session" ? true
+       : sessMode == "Force continuous (24/7)" ? false : not isCont
+
+inSess   = not useSess or session.ismarket
+sessOK   = inSess
+
+// ── FIX-O  A LUNCH BREAK IS NOT A NEW TRADING DAY ────────────────────────────
+// FIX-N's first cut used ONE predicate for two different jobs, and that is wrong
+// on any exchange with a lunch break, such as Tokyo or Hong Kong. "Market opened"
+// rises twice a day there, so each half-day was learned as a full session and the
+// late-session cutoff fired before lunch as well.
+//
+// The two jobs need two different predicates, and the distinction is physical:
+//
+//   newBreak — is this bar's `close[1]` contiguous with it? A lunch gap is a
+//              real gap, so true-range and displacement handling MUST treat it
+//              like an overnight gap. Any rise of session.ismarket qualifies.
+//   newDay   — is this the first bar of the trading day? Only session geometry
+//              cares, and only this must be once per day.
+//
+// session.isfirstbar_regular is true only on the day's first regular bar, not
+// after a break, so it is exactly `newDay`. Both are static per bar.
+newBreak = useSess and session.ismarket and not session.ismarket[1]
+newDay   = useSess and session.isfirstbar_regular
+
+// ── Session geometry in BAR COUNTS, learned from completed sessions ───────────
+// "No new entries in the final N bars" needs to know how long the session is.
+// Rather than hard-code it, carry the length of the PREVIOUS COMPLETED session.
+// That adapts to a half-day, an early close, a lunch break, a different exchange
+// or a different chart timeframe on its own, and it reads only closed data.
+// maxSessLen is the LONGEST completed session seen so far. prevSessLen drives
+// the entry cutoff (where firing a bar early is harmless — it only withholds a
+// trade); maxSessLen drives the flatten backstop below, where firing early would
+// be actively wrong. Both read only completed sessions.
+var int barsInSess  = 0
+var int prevSessLen = na
+var int maxSessLen  = na
+barsInSess := useSess ? (newDay ? 1 : barsInSess + 1) : barsInSess + 1
+if useSess and newDay and bar_index > 0
+    prevSessLen := barsInSess[1]
+    maxSessLen  := na(maxSessLen) ? barsInSess[1] : math.max(maxSessLen, barsInSess[1])
+
+// ── roundClock: "does this symbol have a close worth flattening into?" ───────
+// Settled from the learned bar count rather than from syminfo.type, so it is
+// right for index CFDs, perpetuals and any ticker whose type string does not
+// disclose its hours. If the session spans essentially the whole day there is
+// no close, so neither the entry cutoff nor the forced flatten should apply.
+//
+// 0.98 separates a genuine 24h session (1.00 of a day) from the longest common
+// session that still has a close (23h futures, about 0.96). It is NOT fed back
+// into useSess: that would be circular, since maxSessLen depends on useSess.
+barsPerDay = timeframe.isminutes ? 1440.0 / timeframe.multiplier : na
+roundClock = not na(maxSessLen) and not na(barsPerDay) and maxSessLen >= barsPerDay * 0.98
+
+// And the mirror-image case: on a daily or weekly chart each bar IS the whole
+// session, so it is simultaneously the first and the last bar of it. Left
+// unguarded, "no new entries in the final 4 bars" would be true on every bar
+// and the script would emit nothing at all — the same silent-failure mode
+// FIX-N was written to remove, just from the other direction. There is no
+// intraday geometry on a non-intraday chart, so there is nothing to manage.
+noGeom = not timeframe.isintraday or roundClock
+
+// Bars remaining in this session, estimated from the previous one. na until a
+// full session has been observed, in which case no cutoff is applied.
+barsLeft = na(prevSessLen) ? na : prevSessLen - barsInSess
+lateInSess  = useSess and not noGeom and cutoffBars > 0 and not na(barsLeft) and barsLeft < cutoffBars
+earlyInSess = useSess and not noGeom and barsInSess <= skipOpenBars
+
+entryOK  = inSess and not lateInSess and not earlyInSess
+
+// FIX-N also retires the old IST slot index entirely. barsInSess above says the
+// same thing, is correct on every exchange, and survives a change of chart
+// timeframe — whereas the old slotIdx was an integer 0..24 that only meant
+// anything on a 15-minute NSE chart. The FIX-L integer-division bug it used to
+// carry is gone with it, because the expression that had the bug is gone.
+//
+// Square-off. session.islastbar_regular is the exchange's own last bar of the
+// regular session, so this is right on a half-day and on an early close without
+// being told. Inert on continuous symbols, which have no close to flatten into.
+//
+// FIX-O, second part. Per the Pine reference, session.islastbar_regular "might
+// not be true for any bar in a session if no price or volume updates occur
+// during the time period of the last bar" — i.e. on an illiquid stock whose
+// final 15-minute bar never prints, it NEVER fires. The consequence is not
+// cosmetic: the position would never be flattened, it would be carried
+// overnight against this script's entire design, and the state machine would
+// then resolve its stop against tomorrow's opening gap.
+//
+// The backstop is the learned bar count. maxSessLen (not prevSessLen) is used
+// deliberately: a backstop that fires before the longest known session would
+// cut a normal day short after one half-day, which is worse than the problem.
+// At maxSessLen it can only fire at, or after, the real close.
+atSqOff  = useSess and flatAtEnd and not noGeom and (session.islastbar_regular
+       or (not na(maxSessLen) and barsInSess >= maxSessLen))
+
+isTF15   = timeframe.period == "15"
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 4 — VOLATILITY, SESSION-AWARE  (FIX-A)
+// The opening bar's "previous close" belongs to yesterday. Including it would
+// price a 17.75-hour gap as 15-minute range, inflating ATR and mis-sizing every
+// stop and target that depends on it.
+// ════════════════════════════════════════════════════════════════════════════════
+
+// FIX-O: newBreak, not newDay. The bar after a lunch break has a non-contiguous
+// close[1] exactly like the bar after an overnight close, so it gets the same
+// treatment. Using newDay here would price a 1-hour HKEX lunch gap as 15-minute
+// range and inflate ATR once a day on every Asian venue.
+sessTR = newBreak ? high - low
+     : math.max(high - low, math.max(math.abs(high - close[1]), math.abs(low - close[1])))
+atr      = ta.rma(sessTR, atrLen)
+atrMean  = ta.sma(atr, volRegLen)
+volRatio = (not na(atrMean) and atrMean > 0) ? atr / atrMean : 1.0
+er       = f_er(close, erLen)
+
+float volPen = 0.0
+if volRatio > chaosMult
+    volPen := volPen + 12.0
+if er < erMin
+    volPen := volPen + 10.0
+if volRatio < quietMult
+    volPen := volPen + 6.0
+
+volBlock  = na(atr) or atr <= 0 or volRatio > hardChaos or (volRatio < quietMult and er < erMin * 0.7)
+regimeTxt = volRatio > hardChaos ? "Chaotic" : volRatio > chaosMult ? "Expanded" : volRatio < quietMult ? "Compressed" : er < erMin ? "Choppy" : "Normal"
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 5 — MARKET STRUCTURE
+// Confirmed pivots are used ONLY to label the regime (BOS / CHoCH / HH-HL).
+// They are deliberately NOT used for stop placement any more — see FIX-C.
+// ════════════════════════════════════════════════════════════════════════════════
+
+ph = ta.pivothigh(high, pivLen, pivLen)
+pl = ta.pivotlow(low,  pivLen, pivLen)
+
+var float sh1 = na
+var float sh2 = na
+var float sl1 = na
+var float sl2 = na
+var float actPH = na
+var float actPL = na
+
+if not na(ph)
+    sh2   := sh1
+    sh1   := ph
+    actPH := ph
+if not na(pl)
+    sl2   := sl1
+    sl1   := pl
+    actPL := pl
+
+rawBosUp = not na(actPH) and close > actPH
+rawBosDn = not na(actPL) and close < actPL
+
+// FIX-D: symmetric arbitration. Previously bosUp needed close > open while
+// bosDn accepted close <= open, so a doji always broke bearish.
+bothBos = rawBosUp and rawBosDn
+bosUp   = bothBos ? (close > open) : rawBosUp
+bosDn   = bothBos ? (close < open) : rawBosDn
+
+var int structBias = 0
+var int chochUpBar = na
+var int chochDnBar = na
+
+var int lastBosBar = na
+
+if bosUp
+    if structBias == -1
+        chochUpBar := bar_index
+    structBias  := 1
+    actPH       := na
+    lastBosBar  := bar_index
+if bosDn
+    if structBias == 1
+        chochDnBar := bar_index
+    structBias  := -1
+    actPL       := na
+    lastBosBar  := bar_index
+
+chochUpFresh = not na(chochUpBar) and (bar_index - chochUpBar) <= chochWin
+chochDnFresh = not na(chochDnBar) and (bar_index - chochDnBar) <= chochWin
+
+// ── FIX-G  STRUCTURE BIAS HAD NO EXPIRY ──────────────────────────────────────
+// structBias was latched by a break of structure and then held that value until
+// an OPPOSITE break occurred. On a ranging instrument that can be hundreds of
+// bars, during which every signal still collected the full 0.45 structure score
+// from a break that had long since stopped describing the market. A CHoCH was
+// given a freshness window; the bias it produced was not.
+//
+// Freshness reuses chochWin - the horizon this script ALREADY uses to decide a
+// structural event is current. No new tuned constant is introduced.
+bosFresh   = not na(lastBosBar) and (bar_index - lastBosBar) <= chochWin
+structEff  = bosFresh ? structBias : 0
+
+hh = not na(sh1) and not na(sh2) and sh1 > sh2
+hl = not na(sl1) and not na(sl2) and sl1 > sl2
+lh = not na(sh1) and not na(sh2) and sh1 < sh2
+ll = not na(sl1) and not na(sl2) and sl1 < sl2
+
+structTxt = structBias == 1 ? (hh and hl ? "Bullish (HH/HL)" : "Bullish") : structBias == -1 ? (lh and ll ? "Bearish (LH/LL)" : "Bearish") : "Range"
+
+// Current structural extremes used for the STOP (FIX-C). ta.lowest/ta.highest
+// over closed bars is known at this bar's close and is never revised.
+curLo = ta.lowest(low,  swingLook)
+curHi = ta.highest(high, swingLook)
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 6 — TREND ENGINE
+// ════════════════════════════════════════════════════════════════════════════════
+
+emaFast = ta.ema(close, fastLen)
+emaSlow = ta.ema(close, slowLen)
+emaBase = ta.ema(close, baseLen)
+
+kFast = 2.0 / 3.0
+kSlow = 2.0 / 31.0
+sc    = math.pow(er * (kFast - kSlow) + kSlow, 2)
+var float kama = na
+kama := na(kama[1]) ? close : kama[1] + sc * (close - kama[1])
+
+slopeN = na(atr) or atr <= 0 ? 0.0 : (emaFast - emaFast[slopeLen]) / atr
+sepN   = na(atr) or atr <= 0 ? 0.0 : (emaFast - emaSlow) / atr
+
+float tBull = 0.0
+tBull := tBull + (close > kama      ? 0.25 : 0.0)
+tBull := tBull + (emaFast > emaSlow ? 0.25 : 0.0)
+tBull := tBull + f_ramp(slopeN, 0.0, slopeRef) * 0.25
+tBull := tBull + (close > emaBase   ? 0.15 : 0.0)
+tBull := tBull + (sepN > 0.15       ? 0.10 : 0.0)
+tBull := f_c01(tBull)
+
+float tBear = 0.0
+tBear := tBear + (close < kama      ? 0.25 : 0.0)
+tBear := tBear + (emaFast < emaSlow ? 0.25 : 0.0)
+tBear := tBear + f_ramp(-slopeN, 0.0, slopeRef) * 0.25
+tBear := tBear + (close < emaBase   ? 0.15 : 0.0)
+tBear := tBear + (sepN < -0.15      ? 0.10 : 0.0)
+tBear := f_c01(tBear)
+
+trendTxt = tBull > 0.65 ? "Up" : tBear > 0.65 ? "Down" : "Flat"
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 7 — HIGHER TIMEFRAME  (FIX-B)
+// Fixed 60-minute. TradingView aligns HTF bars to the exchange session, so on
+// NSE the 09:15 bar opens the first hourly bucket correctly. The old auto-ladder
+// bucketed by wall-clock and produced ragged groups.
+// ════════════════════════════════════════════════════════════════════════════════
+
+f_htfBundle() =>
+    e1 = ta.ema(close, htfFastL)
+    e2 = ta.ema(close, htfSlowL)
+    rr = ta.rsi(close, htfRsiL)
+    [e1[1], e2[1], rr[1], close[1]]
+
+[hFast, hSlow, hRsi, hClose] = request.security(syminfo.tickerid, htfRes, f_htfBundle(), lookahead = barmerge.lookahead_on)
+
+htfReady = not na(hFast) and not na(hSlow) and not na(hRsi) and not na(hClose)
+
+float hBull = 0.0
+float hBear = 0.0
+if htfReady
+    hBull := (hClose > hFast ? 0.40 : 0.0) + (hFast > hSlow ? 0.35 : 0.0) + (hRsi > 50 ? 0.25 : 0.0)
+    hBear := (hClose < hFast ? 0.40 : 0.0) + (hFast < hSlow ? 0.35 : 0.0) + (hRsi < 50 ? 0.25 : 0.0)
+
+htfTxt = not htfReady ? "n/a" : hBull >= 0.7 ? "Bullish" : hBear >= 0.7 ? "Bearish" : "Mixed"
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 8 — MOMENTUM  (FIX-F: displacement clamped to the session)
+// ════════════════════════════════════════════════════════════════════════════════
+
+rsiV     = ta.rsi(close, rsiLen)
+rsiSlope = rsiV - rsiV[rsiSlopeL]
+[macdLine, macdSigLine, macdHist] = ta.macd(close, macdF, macdS, macdSig)
+histAcc = macdHist - macdHist[1]
+
+// Bars elapsed since the last price discontinuity, so the displacement lookback
+// cannot reach across a gap during the first bars after one.
+// FIX-O: newBreak, not newDay — same reasoning as sessTR. A 5-bar displacement
+// measured across an HKEX lunch break is measuring the lunch break.
+var int barsToday = 0
+barsToday := newBreak ? 0 : barsToday + 1
+dispBack  = math.min(dispLen, math.max(barsToday, 1))
+rocN      = na(atr) or atr <= 0 ? 0.0 : (close - close[dispBack]) / atr
+
+float mBull = 0.0
+mBull := mBull + (rsiV > 50 ? 0.20 : rsiV > 45 ? 0.10 : 0.0)
+mBull := mBull + (rsiSlope > 0 ? 0.20 : 0.0)
+mBull := mBull + (histAcc > 0 ? 0.20 : 0.0)
+mBull := mBull + (macdLine > macdSigLine ? 0.15 : 0.0)
+mBull := mBull + f_ramp(rocN, 0.0, dispRef) * 0.25
+mBull := f_c01(mBull) * (rsiV > rsiHot ? 0.60 : 1.0)
+
+float mBear = 0.0
+mBear := mBear + (rsiV < 50 ? 0.20 : rsiV < 55 ? 0.10 : 0.0)
+mBear := mBear + (rsiSlope < 0 ? 0.20 : 0.0)
+mBear := mBear + (histAcc < 0 ? 0.20 : 0.0)
+mBear := mBear + (macdLine < macdSigLine ? 0.15 : 0.0)
+mBear := mBear + f_ramp(-rocN, 0.0, dispRef) * 0.25
+mBear := f_c01(mBear) * (rsiV < rsiCold ? 0.60 : 1.0)
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 9 — CANDLE / PRICE ACTION
+// ════════════════════════════════════════════════════════════════════════════════
+
+rng      = high - low
+body     = math.abs(close - open)
+bodyR    = rng > 0 ? body / rng : 0.0
+upWick   = high - math.max(close, open)
+dnWick   = math.min(close, open) - low
+closeLoc = rng > 0 ? (close - low) / rng : 0.5
+
+isBullBar = close > open
+isBearBar = close < open
+hasDisp   = not na(atr) and atr > 0 and body > atr * dispAtr
+
+bullEngulf = isBullBar and close[1] < open[1] and close >= open[1] and open <= close[1]
+bearEngulf = isBearBar and close[1] > open[1] and close <= open[1] and open >= close[1]
+bullReject = dnWick > body * wickMult and dnWick > upWick * 1.5 and closeLoc > 0.55
+bearReject = upWick > body * wickMult and upWick > dnWick * 1.5 and closeLoc < 0.45
+strongBull = isBullBar and bodyR > bodyMin and hasDisp
+strongBear = isBearBar and bodyR > bodyMin and hasDisp
+
+// ── FIX-H  THE PULLBACK GATE WAS A TAUTOLOGY ─────────────────────────────────
+// It used to read:
+//
+//     recentLo = ta.lowest(low, pullLook)                 // INCLUDES this bar
+//     popDone  = (high - recentLo) > atr * pullAtr
+//
+// ta.lowest(low, N) includes the current bar. On a displacement candle the bar
+// IS the N-bar low, so recentLo == this bar's low and the test collapses to
+//
+//     (high - low) > 0.80 * atr      i.e.  "is this candle big?"
+//
+// which the displacement term (body > dispAtr * atr) has already required. The
+// gate was satisfied by the very property it existed to restrain, and satisfied
+// most easily on the most extended bar of the move — exactly the bar you least
+// want to enter on. Removing the gate altogether barely changed the signal count
+// in testing: a filter that changes nothing when removed was not filtering.
+//
+// Repair 1: measure the pullback over the pullLook bars BEFORE this one, so the
+//           bar cannot be its own reference.
+recentHi = ta.highest(high[1], pullLook)
+recentLo = ta.lowest(low[1],   pullLook)
+dipDone  = na(atr) or atr <= 0 ? false : (recentHi - low)  > atr * pullAtr
+popDone  = na(atr) or atr <= 0 ? false : (high - recentLo) > atr * pullAtr
+
+float cBull = 0.0
+cBull := cBull + (strongBull ? 0.35 : isBullBar and bodyR > bodyMin * 0.7 ? 0.15 : 0.0)
+cBull := cBull + (bullEngulf or bullReject ? 0.30 : 0.0)
+cBull := cBull + (hasDisp and isBullBar ? 0.20 : 0.0)
+cBull := cBull + f_ramp(closeLoc, 0.55, 0.85) * 0.15
+cBull := f_c01(cBull)
+
+float cBear = 0.0
+cBear := cBear + (strongBear ? 0.35 : isBearBar and bodyR > bodyMin * 0.7 ? 0.15 : 0.0)
+cBear := cBear + (bearEngulf or bearReject ? 0.30 : 0.0)
+cBear := cBear + (hasDisp and isBearBar ? 0.20 : 0.0)
+cBear := cBear + f_ramp(1.0 - closeLoc, 0.55, 0.85) * 0.15
+cBear := f_c01(cBear)
+
+// Repair 2: the gate now VETOES instead of shaving the candle sub-score.
+// The old `* 0.55` multiplier could at most remove 0.45 x wCandle(17) = 7.6
+// points from a score compared against a threshold of 64 with five other
+// components voting, so it almost never changed the outcome.
+pullVetoBuy  = not dipDone
+pullVetoSell = not popDone
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 10 — VOLUME (graceful degradation)
+// ════════════════════════════════════════════════════════════════════════════════
+
+volSma   = ta.sma(volume, volLen)
+volAvail = not na(volume) and not na(volSma) and volSma > 0
+rvol     = volAvail ? volume / volSma : na
+
+float vBull = 0.0
+float vBear = 0.0
+if volAvail
+    base  = f_ramp(rvol, 0.80, math.max(rvolMin, 0.85))
+    vBull := base * (isBullBar ? 1.0 : 0.65)
+    vBear := base * (isBearBar ? 1.0 : 0.65)
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 11 — LIQUIDITY SWEEPS & STRUCTURE SUB-SCORE
+// ════════════════════════════════════════════════════════════════════════════════
+
+swHiRef = ta.highest(high, sweepLen)[1]
+swLoRef = ta.lowest(low,  sweepLen)[1]
+
+bullSweep = not na(swLoRef) and low  < swLoRef and close > swLoRef and close > open
+bearSweep = not na(swHiRef) and high > swHiRef and close < swHiRef and close < open
+
+buyVeto  = useVeto and bearSweep
+sellVeto = useVeto and bullSweep
+
+float sBull = 0.0
+sBull := sBull + (structEff == 1 ? 0.45 : structEff == 0 ? 0.15 : 0.0)
+sBull := sBull + ((hh and hl) ? 0.25 : (hh or hl) ? 0.12 : 0.0)
+sBull := sBull + (chochUpFresh ? 0.20 : 0.0)
+sBull := sBull + (bullSweep ? 0.10 : 0.0)
+sBull := f_c01(sBull)
+
+float sBear = 0.0
+sBear := sBear + (structEff == -1 ? 0.45 : structEff == 0 ? 0.15 : 0.0)
+sBear := sBear + ((lh and ll) ? 0.25 : (lh or ll) ? 0.12 : 0.0)
+sBear := sBear + (chochDnFresh ? 0.20 : 0.0)
+sBear := sBear + (bearSweep ? 0.10 : 0.0)
+sBear := f_c01(sBear)
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 12 — CONFIDENCE SCORE
+// ════════════════════════════════════════════════════════════════════════════════
+
+wSum = wTrend + wStruct + wMom + wCandle + wHtf + (volAvail ? wVol : 0.0)
+
+bullRaw = wTrend * tBull + wStruct * sBull + wMom * mBull + wCandle * cBull + wHtf * hBull + (volAvail ? wVol * vBull : 0.0)
+bearRaw = wTrend * tBear + wStruct * sBear + wMom * mBear + wCandle * cBear + wHtf * hBear + (volAvail ? wVol * vBear : 0.0)
+
+bullScore = wSum > 0 ? math.max(0.0, 100.0 * bullRaw / wSum - volPen) : 0.0
+bearScore = wSum > 0 ? math.max(0.0, 100.0 * bearRaw / wSum - volPen) : 0.0
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 13 — GATES
+// ════════════════════════════════════════════════════════════════════════════════
+
+// ── FIX-J  THE SCORE WAS SILENTLY DILUTED WHENEVER HTF DATA WAS MISSING ──────
+// wSum drops wVol from the DENOMINATOR when volume is unusable, so an absent
+// component neither helps nor hurts — that is this script's declared policy and
+// it is in the wVol tooltip. HTF broke that policy. When request.security had
+// not yet returned (60m EMA-50 needs ~200 15m bars) or returned na, hBull and
+// hBear stayed 0.0 while wHtf = 15 REMAINED in the denominator. The maximum
+// attainable score therefore fell from 100 to 85, so every signal was being
+// judged against an effective threshold of 64/85 = 75% of the evidence that was
+// actually available, for reasons that had nothing to do with the market.
+//
+// The repair is to refuse to score at all while a scored component is missing,
+// rather than to renormalise. Renormalising would let trades fire on incomplete
+// evidence and could only ADD signals; this can only remove them. If a symbol
+// genuinely has no 60m data the indicator now stays silent by design instead of
+// quietly grading on 85% of its own model.
+warmup = math.max(math.max(baseLen, volRegLen), math.max(slowLen, macdS)) + 10
+ready  = bar_index > warmup and not na(atr) and atr > 0 and htfReady
+
+ctrOkBuy  = not (hBear >= 0.70) or (allowCtr and chochUpFresh)
+ctrOkSell = not (hBull >= 0.70) or (allowCtr and chochDnFresh)
+
+// Experimental quality gate. Ships OFF — see its tooltip for why.
+qualOK = not useQual or (er >= qualErMin and volRatio <= qualVolMx)
+
+// FIX-G: refuse to trade on a structural break that has gone stale. The bias is
+// still SHOWN on the dashboard (it is still the last thing that happened), it
+// just no longer authorises an entry once it is older than chochWin bars.
+staleStruct = not bosFresh
+
+baseOK = ready and entryOK and not atSqOff and qualOK and not volBlock and not staleStruct
+
+// FIX-H: pullVetoBuy / pullVetoSell now bind. Previously this condition could
+// only nudge cBull / cBear downward by a few points.
+buyRaw  = baseOK and not buyVeto  and not pullVetoBuy  and ctrOkBuy  and bullScore >= scoreThr and bullScore >= bearScore + minEdge and cBull >= gateCdl and mBull >= gateMom
+sellRaw = baseOK and not sellVeto and not pullVetoSell and ctrOkSell and bearScore >= scoreThr and bearScore >= bullScore + minEdge and cBear >= gateCdl and mBear >= gateMom
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 14 — STATE MACHINE + SQUARE-OFF  (FIX-E)
+// ════════════════════════════════════════════════════════════════════════════════
+
+var bool longArmed  = true
+var bool shortArmed = true
+var int  lastSigBar = na
+
+var int   actDir   = 0
+var float actEntry = na
+var float actSL    = na
+var float actTP1   = na
+
+bool slHit  = false
+bool tp1Hit = false
+if actDir == 1
+    slHit  := low  <= actSL
+    tp1Hit := high >= actTP1
+else if actDir == -1
+    slHit  := high >= actSL
+    tp1Hit := low  <= actTP1
+
+// A position is flat at square-off regardless of where price is. This mirrors
+// the backtester exactly: no trade is ever carried overnight.
+sqOffExit = actDir != 0 and atSqOff
+if slHit or tp1Hit or sqOffExit
+    actDir := 0
+
+if (close < kama and rsiV < 50) or structBias == -1 or slHit or tp1Hit or sqOffExit
+    longArmed := true
+if (close > kama and rsiV > 50) or structBias == 1 or slHit or tp1Hit or sqOffExit
+    shortArmed := true
+
+coolOk    = na(lastSigBar) or (bar_index - lastSigBar) >= coolBars
+confirmed = barstate.isconfirmed
+
+buySignal  = buyRaw  and confirmed and coolOk and longArmed
+sellSignal = sellRaw and confirmed and coolOk and shortArmed
+
+// FIX-D: symmetric tie handling. An exact score tie now fires nothing, rather
+// than silently handing the trade to the long side.
+bothSig   = buySignal and sellSignal
+buyFinal  = bothSig ? (bullScore > bearScore) : buySignal
+sellFinal = bothSig ? (bearScore > bullScore) : sellSignal
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 15 — TP / SL  (FIX-C)
+// The stop now references a CURRENT structural extreme instead of a confirmed
+// pivot that is pivLen bars stale (90 minutes on 15m), which had pushed the raw
+// stop outside the risk band on most trades and made the clamp do the work.
+//
+// Long and short are exact mirrors. Verify by inspection: every min/max, every
+// sign and every buffer below has a matching counterpart.
+// ════════════════════════════════════════════════════════════════════════════════
+
+trendStrong = er > 0.35 and math.abs(slopeN) > slopeRef
+
+f_levels(dir, entry) =>
+    float risk = na
+    float stop = na
+    if dir == 1
+        ref     = na(curLo) ? low : curLo
+        rawStop = math.min(ref, low) - atr * slBuf
+        r       = math.max(atr * minRiskAtr, math.min(atr * maxRiskAtr, entry - rawStop))
+        risk := r
+        stop := entry - r
+    else
+        ref     = na(curHi) ? high : curHi
+        rawStop = math.max(ref, high) + atr * slBuf
+        r       = math.max(atr * minRiskAtr, math.min(atr * maxRiskAtr, rawStop - entry))
+        risk := r
+        stop := entry + r
+    r1 = trendStrong ? rrT1 : rrR1
+    r2 = trendStrong ? rrT2 : rrR2
+    r3 = trendStrong ? rrT3 : rrR3
+    r4 = trendStrong ? rrT4 : rrR4
+    s  = dir == 1 ? 1.0 : -1.0
+    [stop, entry + s * risk * r1, entry + s * risk * r2, entry + s * risk * r3, entry + s * risk * r4, risk]
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 16 — COMMIT
+// ════════════════════════════════════════════════════════════════════════════════
+
+var float actTP2  = na
+var float actTP3  = na
+var float actTP4  = na
+var float actRisk = na
+var float actScr  = na
+var bool  actTrend = false
+
+var array<line>  lnArr = array.new<line>()
+var array<label> lbArr = array.new<label>()
+
+f_lvl(px, cc, txt, sty) =>
+    if showLevels and not na(px)
+        ln = line.new(bar_index, px, bar_index + levelLen, px, color = cc, width = 1, style = sty)
+        array.push(lnArr, ln)
+        lb = label.new(bar_index + levelLen, px, txt + "  " + str.tostring(px, format.mintick),
+             style = label.style_label_left, color = color.new(cc, 82), textcolor = cc, size = size.small)
+        array.push(lbArr, lb)
+
+f_prune() =>
+    while array.size(lnArr) > maxSetups * 6
+        line.delete(array.shift(lnArr))
+    while array.size(lbArr) > maxSetups * 7
+        label.delete(array.shift(lbArr))
+
+sigDir = buyFinal ? 1 : sellFinal ? -1 : 0
+[st_, t1, t2, t3, t4, rk] = f_levels(sigDir == 0 ? 1 : sigDir, close)
+
+if sigDir != 0
+    dir = sigDir
+    actDir   := dir
+    actEntry := close
+    actSL    := st_
+    actTP1   := t1
+    actTP2   := t2
+    actTP3   := t3
+    actTP4   := t4
+    actRisk  := rk
+    actScr   := dir == 1 ? bullScore : bearScore
+    actTrend := trendStrong
+    lastSigBar := bar_index
+    if dir == 1
+        longArmed  := false
+        shortArmed := true
+    else
+        shortArmed := false
+        longArmed  := true
+
+    sigCol = dir == 1 ? colBull : colBear
+    f_lvl(close, colNeut, "ENTRY", line.style_solid)
+    f_lvl(st_,   colBear, "SL",    line.style_dashed)
+    f_lvl(t1,    colBull, "TP1",   line.style_dotted)
+    f_lvl(t2,    colBull, "TP2",   line.style_dotted)
+    f_lvl(t3,    colBull, "TP3",   line.style_dotted)
+    f_lvl(t4,    colBull, "TP4",   line.style_dotted)
+    if showLabels
+        txt = (dir == 1 ? "BUY" : "SELL") + (showScore ? "  S" + str.tostring(math.round(actScr)) : "")
+        lb  = label.new(bar_index, dir == 1 ? low - atr * 0.8 : high + atr * 0.8, txt,
+             style = dir == 1 ? label.style_label_up : label.style_label_down,
+             color = sigCol, textcolor = color.white, size = size.normal)
+        array.push(lbArr, lb)
+    f_prune()
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 17 — PLOTS
+// ════════════════════════════════════════════════════════════════════════════════
+
+plot(showMAs ? emaFast : na, "EMA fast",     color = color.new(#2962ff, 20), linewidth = 1)
+plot(showMAs ? emaSlow : na, "EMA slow",     color = color.new(#ff9800, 20), linewidth = 1)
+plot(showMAs ? emaBase : na, "EMA baseline", color = color.new(#787b86, 40), linewidth = 2)
+plot(showMAs ? kama    : na, "KAMA anchor",  color = close > kama ? color.new(colBull, 0) : color.new(colBear, 0), linewidth = 2)
+
+plot(showStruct ? sh1 : na, "Swing high", color = color.new(colBear, 45), style = plot.style_linebr, linewidth = 1)
+plot(showStruct ? sl1 : na, "Swing low",  color = color.new(colBull, 45), style = plot.style_linebr, linewidth = 1)
+
+bgcolor(showSessBg and entryOK and not atSqOff ? color.new(colNeut, 94) : na, title = "Tradable window")
+
+plotshape(buyFinal,  "BUY marker",  shape.triangleup,   location.belowbar, colBull, size = size.tiny)
+plotshape(sellFinal, "SELL marker", shape.triangledown, location.abovebar, colBear, size = size.tiny)
+// FIX-K: this was location.absolute. With location.absolute the marker is drawn
+// at the NUMERIC VALUE of the series argument, but sqOffExit is a boolean, so
+// the cross was being placed at a fixed price of 0/1 — off-screen on every
+// instrument this script targets. The square-off marker has never been visible.
+plotshape(sqOffExit, "Square-off",  shape.xcross,       location.top,      colNeut, size = size.tiny)
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 18 — DASHBOARD
+// ════════════════════════════════════════════════════════════════════════════════
+
+tblP = tblPos == "Top right" ? position.top_right : tblPos == "Middle right" ? position.middle_right : tblPos == "Bottom right" ? position.bottom_right : tblPos == "Top left" ? position.top_left : position.bottom_left
+var table dash = table.new(tblP, 2, 11, border_width = 1, frame_width = 1, frame_color = color.new(colNeut, 60))
+
+f_row(r, k, v, c) =>
+    table.cell(dash, 0, r, k, text_color = color.new(#b2b5be, 0), text_size = size.small, text_halign = text.align_left,  bgcolor = color.new(#131722, 20))
+    table.cell(dash, 1, r, v, text_color = c, text_size = size.small, text_halign = text.align_right, bgcolor = color.new(#131722, 20))
+
+if showTable and barstate.islast
+    stateTxt = actDir == 1 ? "Long setup live" : actDir == -1 ? "Short setup live" : "Flat"
+    // FIX-N: every string here used to assume one exchange. The session label said
+    // "Outside NSE hours" on an NYSE chart, and the slot row printed "/ 24" because
+    // 24 was hardcoded from the 25-bar NSE 15m day. Both are now derived from the
+    // symbol: syminfo.prefix for the exchange name, prevSessLen for the bar count.
+    sessTxt  = not useSess   ? "Continuous (24/7 symbol)"
+           : roundClock      ? "Round-the-clock session"
+           : noGeom          ? "No intraday session"
+           : not sessOK      ? "Outside " + syminfo.prefix + " hours"
+           : atSqOff         ? "Session close — flattening"
+           : earlyInSess     ? "Open skipped (" + str.tostring(skipOpenBars) + " bars)"
+           : lateInSess      ? "Late — no new entries"
+           : "Entry window open"
+    // The slot denominator is the PREVIOUS completed session's bar count, so it is
+    // correct for any exchange and any timeframe, and adapts to half-days by itself.
+    // It is na until one full session has elapsed — shown as "—" rather than guessed.
+    slotTxt  = not useSess or noGeom ? "—"
+           : na(prevSessLen) ? str.tostring(barsInSess) + " / ?"
+           : str.tostring(barsInSess) + " / " + str.tostring(prevSessLen)
+    f_row(0, "APEX CE · " + timeframe.period + (timeframe.isminutes ? "m" : ""),
+         isTF15 or not warnTF ? htfRes + " bias" : "⚠ tuned on 15m",
+         isTF15 or not warnTF ? color.new(#b2b5be, 0) : colBear)
+    f_row(1, "Session",     sessTxt, entryOK and not atSqOff ? colBull : colNeut)
+    f_row(2, "Session bar", slotTxt, color.new(#b2b5be, 0))
+    f_row(3, "Bull confluence", str.tostring(math.round(bullScore)) + " / 100", bullScore >= scoreThr ? colBull : colNeut)
+    f_row(4, "Bear confluence", str.tostring(math.round(bearScore)) + " / 100", bearScore >= scoreThr ? colBear : colNeut)
+    f_row(5, "Trend",       trendTxt,  trendTxt == "Up" ? colBull : trendTxt == "Down" ? colBear : colNeut)
+    f_row(6, "Structure",   structTxt, structBias == 1 ? colBull : structBias == -1 ? colBear : colNeut)
+    f_row(7, "HTF " + htfRes, htfTxt,  htfTxt == "Bullish" ? colBull : htfTxt == "Bearish" ? colBear : colNeut)
+    f_row(8, "Volatility",  regimeTxt + "  (" + str.tostring(volRatio, "#.00") + "x)", volBlock ? colBear : colNeut)
+    f_row(9, "Efficiency",  str.tostring(er, "#.00") + (useQual ? (er >= qualErMin ? "  ✓" : "  ✗") : ""),
+         useQual ? (er >= qualErMin and volRatio <= qualVolMx ? colBull : colBear) : colNeut)
+    f_row(10, "State",      stateTxt, actDir == 1 ? colBull : actDir == -1 ? colBear : colNeut)
+
+// ════════════════════════════════════════════════════════════════════════════════
+// SECTION 19 — ALERTS
+// BUY and SELL are gated on barstate.isconfirmed, so they fire once at bar close.
+// The session-close condition is calendar-driven and is true for the whole final
+// bar, so with "Once per bar" it can fire when that bar OPENS. Choose "Once per
+// bar close" when creating that alert if you want it at the close.
+// ════════════════════════════════════════════════════════════════════════════════
+
+alertcondition(buyFinal,   "ACE · BUY",        "ACE BUY confirmed on {{ticker}} {{interval}} at {{close}}")
+alertcondition(sellFinal,  "ACE · SELL",       "ACE SELL confirmed on {{ticker}} {{interval}} at {{close}}")
+alertcondition(sqOffExit,  "ACE · SESSION CLOSE", "ACE session-close flatten on {{ticker}}")
+
+if buyFinal or sellFinal
+    side = buyFinal ? "BUY" : "SELL"
+    // FIX-N: the venue line used to read "NSE intraday" on every symbol, including
+    // crypto. syminfo.prefix is the actual listing venue.
+    msg  = "ACE " + side + " · " + syminfo.ticker + " · " + timeframe.period + " · " + syminfo.prefix +
+         "\nConfluence score (NOT a probability): " + str.tostring(math.round(actScr)) + "/100  (" + (actTrend ? "trend profile" : "range profile") + ")" +
+         "\nEntry: " + str.tostring(actEntry, format.mintick) +
+         "\nSL: "    + str.tostring(actSL,    format.mintick) +
+         "\nTP1: "   + str.tostring(actTP1,   format.mintick) +
+         "\nTP2: "   + str.tostring(actTP2,   format.mintick) +
+         "\nTP3: "   + str.tostring(actTP3,   format.mintick) +
+         "\nTP4: "   + str.tostring(actTP4,   format.mintick) +
+         "\nRisk/unit: " + str.tostring(actRisk, format.mintick) +
+         "\nSession: " + (useSess ? (flatAtEnd ? "flatten at " + syminfo.prefix + " session close" : "no forced flatten") : "continuous symbol — no square-off")
+    alert(msg, alert.freq_once_per_bar_close)

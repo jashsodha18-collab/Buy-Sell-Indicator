@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.venv/
+
+# Local tool config
+.claude/
+.vscode/
+.idea/
+.DS_Store
+.env*
+
+# Market data is never committed: see docs/DATA_RIGHTS.md
+data/
+*.csv
+*.json
+*.parquet
