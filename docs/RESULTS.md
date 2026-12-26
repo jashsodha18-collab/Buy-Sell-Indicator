@@ -21,6 +21,12 @@ Figures are left out on purpose. The price data came from Yahoo Finance, and the
 - **Score:** it did not separate winners from losers better than random numbers did. A deliberately informative number did, which confirms the check works.
 - **Earlier India-only study:** an earlier version of the script also failed to cover itemised Indian costs, and so did the best of 36 filter settings. That filter is still in the script, switched off by default. The code and data for that study were lost, so it can't be reproduced.
 
+## Corrections
+
+- **Hourly trend on 24-hour symbols:** the Python version grouped hourly bars by counting from the first bar supplied, so a missing or late-starting bar shifted every later hour. This affected Bitcoin and EUR/USD in the sample above. The Pine script was not affected.
+- **Crypto session type:** the Pine script did not recognise TradingView's `spot` and `swap` symbol types as 24-hour markets. This is fixed.
+- **Crypto price steps:** the Pine script compared prices with unrounded stop and target levels while showing rounded ones. On crypto it now uses the rounded levels for both. Other symbols are unchanged.
+
 ## What was verified
 
 | Check | Status |
@@ -36,6 +42,7 @@ Figures are left out on purpose. The price data came from Yahoo Finance, and the
 - **Pine and Python signals have not been compared one by one.** They can differ in moving-average warm-up, higher-timeframe alignment around lunch breaks, and price data.
 - Session lengths were inferred from timestamps, so TradingView's bar count may differ.
 - Only the default settings on 15-minute bars were tested.
+- `research.evaluate` does not apply crypto price-step rounding. This matters mainly for very low-priced coins.
 
 ## Other limits
 

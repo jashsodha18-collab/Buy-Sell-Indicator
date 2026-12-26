@@ -6,7 +6,8 @@ compared signal-for-signal with a live chart. Known assumptions:
 
   * Session flags are inferred from gaps between timestamps instead of an
     exchange calendar.
-  * Higher-timeframe bars restart after every session break, lunch included.
+  * Higher-timeframe bars restart after every session break, lunch included. On
+    continuous symbols they follow the UTC clock hour.
   * Moving averages use the seeding shown in the Pine v6 reference manual.
 """
 import csv, math
@@ -174,8 +175,30 @@ P0 = dict(
     skipOpenBars=0, cutoffBars=4, flatAtEnd=True,
 )
 
+def on_tick(entry, move, tick):
+    """Pine's f_px: snap a level to the price grid, at least one tick from entry."""
+    if not tick: return entry+move
+    n = max(1, math.floor(abs(move)/tick+0.5))
+    places = max(0, round(-math.log10(tick))+2)
+    return round(round((entry+math.copysign(n*tick, move))/tick)*tick, places)
+
+
+def htf_buckets(bars, useSess, newB, size, tf_min=15):
+    """Hourly bucket of each bar. Session symbols count from the session's first
+    bar; continuous symbols use the clock, so a history that starts at :15 or has
+    a missing bar cannot shift every later hour."""
+    if not useSess: return [b["t"]//(size*tf_min*60) for b in bars]
+    out, base = [], 0
+    for i in range(len(bars)):
+        if newB[i]: base = i
+        out.append((i-base)//size)
+    return out
+
+
 # ───────────────────────────────── engine ───────────────────────────────────
-def run(bars, P=None, sess="session"):
+def run(bars, P=None, sess="session", tick=None):
+    """tick: price increment. Pass it for crypto only, as the Pine script rounds
+    stop and target to the tick on crypto and nowhere else."""
     p = dict(P0); p.update(P or {})
     n = len(bars)
     if n < 260: return []
@@ -231,10 +254,7 @@ def run(bars, P=None, sess="session"):
     # TradingView aligns HTF bars to the exchange session, so the first bar of
     # the session opens a fresh 60m bucket. Bucket index must therefore be
     # session-relative, not wall-clock.
-    bid, base = [0]*n, 0
-    for i in range(n):
-        if useSess and newB[i]: base = i
-        bid[i] = (i-base)//p["htfBars"]
+    bid = htf_buckets(bars, useSess, newB, p["htfBars"])
     hC, last = [], {}
     for i in range(n):
         key = (base_of(bid, newB, i, useSess), bid[i])
@@ -435,15 +455,16 @@ def run(bars, P=None, sess="session"):
                 ref = L[i] if isna(curLo[i]) else curLo[i]
                 raw = min(ref, L[i]) - a*p["slBuf"]
                 risk = max(a*p["minRiskAtr"], min(a*p["maxRiskAtr"], ent-raw))
-                stop = ent-risk
+                stop = on_tick(ent, -risk, tick)
             else:
                 ref = H[i] if isna(curHi[i]) else curHi[i]
                 raw = max(ref, H[i]) + a*p["slBuf"]
                 risk = max(a*p["minRiskAtr"], min(a*p["maxRiskAtr"], raw-ent))
-                stop = ent+risk
+                stop = on_tick(ent, risk, tick)
+            tp = [on_tick(ent, d*risk*x, tick) for x in rr]
+            if tick: risk = abs(ent-stop)
             rec = dict(i=i, t=bars[i]["t"], dir=d, entry=ent, sl=stop, risk=risk,
-                       tp1=ent+d*risk*rr[0], tp2=ent+d*risk*rr[1],
-                       tp3=ent+d*risk*rr[2], tp4=ent+d*risk*rr[3],
+                       tp1=tp[0], tp2=tp[1], tp3=tp[2], tp4=tp[3],
                        score=bullScore if d == 1 else bearScore,
                        tB=tB if d == 1 else tR, sB=sB if d == 1 else sR,
                        mB=mB if d == 1 else mR, cB=cB if d == 1 else cR,

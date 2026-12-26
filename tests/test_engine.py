@@ -1,5 +1,5 @@
 import unittest
-from research.engine import run, resolve, session_flags
+from research.engine import htf_buckets, on_tick, resolve, run, session_flags
 from research.evaluate import auc
 from research.synthetic import bars
 
@@ -40,6 +40,43 @@ class SessionModel(unittest.TestCase):
     def test_continuous_symbol_has_no_sessions(self):
         _, _, brk, day = session_flags(bars(5, 1, continuous=True), "continuous")
         self.assertFalse(any(brk) or any(day))
+
+
+class Crypto(unittest.TestCase):
+    def test_hourly_buckets_follow_the_clock(self):
+        """Regression: buckets were counted from the first bar supplied."""
+        d = bars(3, 1, continuous=True)
+        for part in (d[1:], d[3:], d[:50]+d[51:]):      # late start, missing bar
+            b = htf_buckets(part, False, None, 4)
+            self.assertEqual(b, [x["t"]//3600 for x in part])
+        d_long = bars(14, 6, continuous=True)
+        a = {s["t"] for s in run(d_long, sess="continuous")}
+        self.assertTrue(a)
+        keep = d_long[600]["t"]
+        late = {s["t"] for s in run(d_long[4:], sess="continuous")}
+        self.assertEqual({t for t in a if t > keep}, {t for t in late if t > keep})
+
+    def test_levels_sit_on_the_tick(self):
+        """Regression: the label was rounded but the hit test was not."""
+        for tick, px in ((0.01, 100.0), (1e-5, 0.09), (1e-8, 8e-6)):
+            d = [dict(b, **{k: round(b[k]*px/100/tick)*tick for k in "ohlc"})
+                 for b in bars(14, 6, continuous=True)]
+            sigs = run(d, sess="continuous", tick=tick)
+            self.assertGreater(len(sigs), 3)
+            for s in sigs:
+                for k in ("sl", "tp1", "tp2", "tp3", "tp4"):
+                    n = (s[k]-s["entry"])/tick
+                    self.assertAlmostEqual(n, round(n), places=3)
+                    self.assertGreaterEqual(abs(round(n)), 1)
+                self.assertLess((s["sl"]-s["entry"])*(s["tp1"]-s["entry"]), 0)
+
+    def test_touching_the_displayed_price_counts(self):
+        self.assertEqual(on_tick(8.00e-6, 3.4e-8, 1e-8), 8.03e-6)
+        self.assertEqual(on_tick(100.1, -0.2, 0.01), 99.9)
+        self.assertEqual(on_tick(8.00e-6, -1e-10, 1e-8), 7.99e-6)   # never zero ticks
+
+    def test_no_rounding_without_a_tick(self):
+        self.assertEqual(on_tick(100.0, 0.123456, None), 100.0+0.123456)
 
 
 class Symmetry(unittest.TestCase):

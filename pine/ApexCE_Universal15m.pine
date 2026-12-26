@@ -208,11 +208,12 @@ f_er(src, len) =>
 // chooses. session.ismarket is true exactly during the symbol's regular trading
 // hours on whatever exchange it lists on, and is true continuously on symbols
 // that have no session. Nothing below names an exchange, a timezone or an hour.
-// FIX-O, third part. Only the two types that are always continuous are matched
-// here. Other syminfo.type values can also be round-the-clock ("spot" and "swap"
-// crypto tickers, for example); those run in session mode and are handled by
-// roundClock below, once one full session has been observed.
-isCont   = syminfo.type == "crypto" or syminfo.type == "forex"
+// FIX-P: TradingView labels exchange crypto pairs "spot" (BINANCE:BTCUSDT,
+// COINBASE:BTCUSD) and perpetuals "swap" (BINANCE:BTCUSDT.P), not "crypto".
+// Matching "crypto" alone sent them down the stock-session path, which relied on
+// roundClock to undo it and described a session close that does not exist.
+isCrypto = syminfo.type == "crypto" or syminfo.type == "spot" or syminfo.type == "swap"
+isCont   = isCrypto or syminfo.type == "forex"
 useSess  = sessMode == "Force regular session" ? true
        : sessMode == "Force continuous (24/7)" ? false : not isCont
 
@@ -731,6 +732,14 @@ sellFinal = bothSig ? (bearScore > bullScore) : sellSignal
 
 trendStrong = er > 0.35 and math.abs(slopeN) > slopeRef
 
+// FIX-P: on crypto, put SL and TP on the symbol's price grid. Labels are always
+// rounded to the tick, but the hit test used the unrounded price, so a level could
+// be touched on the chart and not count. That matters on low-priced coins, where
+// the whole stop can be a few ticks. Other symbols keep the exact price as before.
+f_px(entry, move) =>
+    t = syminfo.mintick
+    isCrypto ? math.round_to_mintick(entry + math.sign(move) * math.max(1.0, math.round(math.abs(move) / t)) * t) : entry + move
+
 f_levels(dir, entry) =>
     float risk = na
     float stop = na
@@ -739,19 +748,19 @@ f_levels(dir, entry) =>
         rawStop = math.min(ref, low) - atr * slBuf
         r       = math.max(atr * minRiskAtr, math.min(atr * maxRiskAtr, entry - rawStop))
         risk := r
-        stop := entry - r
+        stop := f_px(entry, -r)
     else
         ref     = na(curHi) ? high : curHi
         rawStop = math.max(ref, high) + atr * slBuf
         r       = math.max(atr * minRiskAtr, math.min(atr * maxRiskAtr, rawStop - entry))
         risk := r
-        stop := entry + r
+        stop := f_px(entry, r)
     r1 = trendStrong ? rrT1 : rrR1
     r2 = trendStrong ? rrT2 : rrR2
     r3 = trendStrong ? rrT3 : rrR3
     r4 = trendStrong ? rrT4 : rrR4
     s  = dir == 1 ? 1.0 : -1.0
-    [stop, entry + s * risk * r1, entry + s * risk * r2, entry + s * risk * r3, entry + s * risk * r4, risk]
+    [stop, f_px(entry, s * risk * r1), f_px(entry, s * risk * r2), f_px(entry, s * risk * r3), f_px(entry, s * risk * r4), risk]
 
 // ════════════════════════════════════════════════════════════════════════════════
 // SECTION 16 — COMMIT

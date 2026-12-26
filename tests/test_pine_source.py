@@ -30,6 +30,18 @@ class PineSource(unittest.TestCase):
     def test_alert_still_lists_every_level(self):
         for name in ("Entry", "SL", "TP1", "TP2", "TP3", "TP4"): self.assertIn(f'"\\n{name}: "', CODE)
 
+    def test_crypto_pairs_and_perpetuals_are_continuous(self):
+        """Regression: exchange crypto is typed "spot" or "swap", not "crypto"."""
+        types = lambda n: set(re.findall(r'syminfo\.type == "(\w+)"', re.search(rf"^{n}\s*=(.*)", CODE, re.M)[1]))
+        self.assertEqual(types("isCrypto"), {"crypto", "spot", "swap"})
+        self.assertEqual(types("isCont"), {"forex"})
+        self.assertRegex(CODE, r'isCont\s*= isCrypto or ')
+
+    def test_only_crypto_levels_are_rounded(self):
+        self.assertRegex(CODE, r"isCrypto \? math\.round_to_mintick\(.*\) : entry \+ move\n")
+        self.assertEqual(len(re.findall(r"\bisCrypto\b", CODE)), 3)     # defined, isCont, f_px
+        self.assertEqual(CODE.count("f_px(entry, "), 7)      # definition + SL x2 + TP x4
+
     def test_indicator_only(self): self.assertNotRegex(CODE, r"\bstrategy\s*[.(]")
 
     def test_mirror_defaults_match_pine_inputs(self):

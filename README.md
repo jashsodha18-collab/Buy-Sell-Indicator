@@ -33,7 +33,7 @@ The editor shows two `CW10026` warnings about how colour inputs line up in the s
 | | Support |
 |---|---|
 | Stocks, funds, indices, futures | Uses the symbol's regular session. By default there are no new entries in the last 4 bars, and open setups end at the session close. |
-| Crypto and forex | Treated as continuous, with no session close. |
+| Crypto and forex | Treated as continuous, with no session close. This includes exchange pairs such as BTCUSDT and perpetuals. On crypto, the stop and targets are rounded to the symbol's price step. |
 | Unusual hours | Override with the **Session model** input. |
 | 15-minute charts | The only timeframe tested. |
 | Other charts below 60 minutes | Should run, but untested. The dashboard shows a warning. |
