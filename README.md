@@ -11,7 +11,8 @@ A TradingView indicator in Pine Script v6 that combines trend, market structure,
 ## What it does
 
 - Scores six components from 0 to 100, then applies session, volatility, pullback and freshness rules before a signal is allowed.
-- Draws an entry, a stop based on recent highs or lows plus an ATR buffer, and four targets at fixed multiples of the risk.
+- Draws three levels for each setup: the entry, one stop-loss (SL) based on recent highs or lows plus an ATR buffer, and one take-profit (TP1) at a fixed multiple of the risk.
+- Calculates three further targets (TP2 to TP4). They appear in the BUY and SELL alert messages, not on the chart.
 - Reads trading hours from the symbol, including lunch breaks, instead of using a fixed clock.
 - Sends alerts for BUY, SELL and session close. It is an indicator, not a strategy: it places no orders and connects to no broker.
 
@@ -59,7 +60,7 @@ The logic was tested offline in Python on 15-minute bars: 20 symbols from seven 
 **Two gaps to know about:**
 
 - The Pine and Python versions have **not been compared signal by signal**, so the results above describe the Python version.
-- The Pine script compiles in TradingView's editor, but it has **not been run on a live chart** for this release.
+- The Pine script compiles in TradingView's editor, but it has **not been run on a live chart**.
 
 The figures are not published because the rights to publish statistics based on that price data are unconfirmed. Method and limits: [docs/RESULTS.md](docs/RESULTS.md).
 

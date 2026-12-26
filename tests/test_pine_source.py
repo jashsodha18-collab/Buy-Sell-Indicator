@@ -21,6 +21,15 @@ class PineSource(unittest.TestCase):
         self.assertIn("[e1[1], e2[1], rr[1], close[1]]", CODE)
         self.assertIn("f_htfBundle(), lookahead = barmerge.lookahead_on", CODE)
 
+    def test_chart_shows_one_target_and_one_stop(self):
+        drawn = re.findall(r'^    f_lvl\((\w+),.*?"(\w+)"', CODE, re.M)
+        self.assertEqual(drawn, [("close", "ENTRY"), ("st_", "SL"), ("t1", "TP1")])
+        self.assertIn(f"array.size(lnArr) > maxSetups * {len(drawn)}\n", CODE)
+        self.assertIn(f"array.size(lbArr) > maxSetups * {len(drawn)+1}\n", CODE)
+
+    def test_alert_still_lists_every_level(self):
+        for name in ("Entry", "SL", "TP1", "TP2", "TP3", "TP4"): self.assertIn(f'"\\n{name}: "', CODE)
+
     def test_indicator_only(self): self.assertNotRegex(CODE, r"\bstrategy\s*[.(]")
 
     def test_mirror_defaults_match_pine_inputs(self):

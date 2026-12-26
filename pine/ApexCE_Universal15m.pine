@@ -775,10 +775,12 @@ f_lvl(px, cc, txt, sty) =>
              style = label.style_label_left, color = color.new(cc, 82), textcolor = cc, size = size.small)
         array.push(lbArr, lb)
 
+// Each setup draws 3 lines (entry, SL, TP1) and 4 labels (those plus BUY / SELL).
+// TP2 to TP4 are still calculated and sent in the alert, but are not drawn.
 f_prune() =>
-    while array.size(lnArr) > maxSetups * 6
+    while array.size(lnArr) > maxSetups * 3
         line.delete(array.shift(lnArr))
-    while array.size(lbArr) > maxSetups * 7
+    while array.size(lbArr) > maxSetups * 4
         label.delete(array.shift(lbArr))
 
 sigDir = buyFinal ? 1 : sellFinal ? -1 : 0
@@ -808,9 +810,6 @@ if sigDir != 0
     f_lvl(close, colNeut, "ENTRY", line.style_solid)
     f_lvl(st_,   colBear, "SL",    line.style_dashed)
     f_lvl(t1,    colBull, "TP1",   line.style_dotted)
-    f_lvl(t2,    colBull, "TP2",   line.style_dotted)
-    f_lvl(t3,    colBull, "TP3",   line.style_dotted)
-    f_lvl(t4,    colBull, "TP4",   line.style_dotted)
     if showLabels
         txt = (dir == 1 ? "BUY" : "SELL") + (showScore ? "  S" + str.tostring(math.round(actScr)) : "")
         lb  = label.new(bar_index, dir == 1 ? low - atr * 0.8 : high + atr * 0.8, txt,

@@ -35,7 +35,7 @@ def render(before=52, after=32):
     data, s, shown, a, z = pick(before, after)
     view = data[a:z]
     levels = [("Entry", s["entry"], INK), ("Stop", s["sl"], DOWN),
-              ("TP1", s["tp1"], UP), ("TP2", s["tp2"], UP)]
+              ("TP1", s["tp1"], UP)]
     ys = [b["h"] for b in view]+[b["l"] for b in view]+[v for _, v, _ in levels]
     pad = (max(ys)-min(ys))*0.09
     lo, hi = min(ys)-pad, max(ys)+pad
