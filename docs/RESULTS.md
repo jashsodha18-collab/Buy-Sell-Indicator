@@ -26,23 +26,26 @@ Figures are left out on purpose. The price data came from Yahoo Finance, and the
 - **Hourly trend on 24-hour symbols:** the Python version grouped hourly bars by counting from the first bar supplied, so a missing or late-starting bar shifted every later hour. This affected Bitcoin and EUR/USD in the sample above. The Pine script was not affected.
 - **Crypto session type:** the Pine script did not recognise TradingView's `spot` and `swap` symbol types as 24-hour markets. This is fixed.
 - **Crypto price steps:** the Pine script compared prices with unrounded stop and target levels while showing rounded ones. On crypto it now uses the rounded levels for both. Other symbols are unchanged.
+- **One target:** TP2 to TP4 have been removed from the settings and the alert messages, so the alerts now match the chart on every symbol.
 
 ## What was verified
 
 | Check | Status |
 |---|---|
-| Pine v6 compilation | TradingView's Pine Editor reported 0 errors and 2 cosmetic warnings on 27 December 2026. |
+| Pine v6 compilation | TradingView's Pine Editor reported 0 errors and 2 cosmetic warnings for each script on 28 December 2026. |
 | BUY and SELL wait for the bar to close | Confirmed in the source; an automated test fails if the condition is removed. |
 | No use of future bars | Tested on the Python version, on synthetic bars, by cutting the data at every bar from 300 onward. Earlier signals never changed. |
 | Settings match between Pine and Python | Automated test. |
+| Crypto levels are on the correct side of entry and on the price step | Automated test on synthetic bars. |
+| Behaviour on TradingView charts | Checked by hand by the author on a few 15-minute charts: plotted levels, alert values and the session-close marker. The strategy script was also run in the Strategy Tester; its results are not included. |
+| Strategy script matches the indicator | An automated test compares the inputs, signals and levels in both files. |
 
 ## Not verified
 
-- **The script has not been run on a TradingView chart for this release.** Runtime errors, drawing, alerts and live bar behaviour are therefore untested.
 - **Pine and Python signals have not been compared one by one.** They can differ in moving-average warm-up, higher-timeframe alignment around lunch breaks, and price data.
 - Session lengths were inferred from timestamps, so TradingView's bar count may differ.
 - Only the default settings on 15-minute bars were tested.
-- `research.evaluate` does not apply crypto price-step rounding. This matters mainly for very low-priced coins.
+- `research.evaluate` does not apply crypto price-step rounding. Use `research.backtest` for crypto.
 
 ## Other limits
 

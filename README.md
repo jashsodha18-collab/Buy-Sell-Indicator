@@ -11,8 +11,8 @@ A TradingView indicator in Pine Script v6 that combines trend, market structure,
 ## What it does
 
 - Scores six components from 0 to 100, then applies session, volatility, pullback and freshness rules before a signal is allowed.
-- Draws three levels for each setup: the entry, one stop-loss (SL) based on recent highs or lows plus an ATR buffer, and one take-profit (TP1) at a fixed multiple of the risk.
-- Calculates three further targets (TP2 to TP4). They appear in the BUY and SELL alert messages, not on the chart.
+- Gives each setup one entry, one stop-loss (SL) and one take-profit (TP1). The stop sits beyond recent highs or lows plus an ATR buffer, within a maximum distance. The chart and the alerts use the same levels.
+- By default the stop is at most 3 ATR from entry, and TP1 is the same distance as the stop. ATR is the average size of a recent bar's move. The rule is the same on every symbol; on crypto the levels are also rounded to the symbol's price step.
 - Reads trading hours from the symbol, including lunch breaks, instead of using a fixed clock.
 - Sends alerts for BUY, SELL and session close. It is an indicator, not a strategy: it places no orders and connects to no broker.
 
@@ -28,12 +28,21 @@ The score is a selection rule, not a probability.
 
 The editor shows two `CW10026` warnings about how colour inputs line up in the settings window. They do not affect signals.
 
+## Strategy Tester script
+
+[`pine/ApexCE_Universal15m_STRATEGY_TEST.pine`](pine/ApexCE_Universal15m_STRATEGY_TEST.pine) is a **test script**, not a trading system. It has the same signals and levels as the indicator, with simulated orders, and connects to no broker. Install it the same way, as a separate script.
+
+- **Costs:** 0.12% per order, an assumed 0.10% fee plus 0.02% for spread and slippage. Slippage is set to 0 so the cost is not counted twice.
+- **Fills:** entry at the next bar's open, then one stop and one target.
+
+The script's header explains the remaining assumptions. A backtest is a simulation, not evidence of future results.
+
 ## Sessions and timeframes
 
 | | Support |
 |---|---|
 | Stocks, funds, indices, futures | Uses the symbol's regular session. By default there are no new entries in the last 4 bars, and open setups end at the session close. |
-| Crypto and forex | Treated as continuous, with no session close. This includes exchange pairs such as BTCUSDT and perpetuals. On crypto, the stop and targets are rounded to the symbol's price step. |
+| Crypto and forex | Treated as continuous, with no session close. This includes exchange pairs such as BTCUSDT and perpetuals. On crypto, the stop and target are rounded to the symbol's price step. |
 | Unusual hours | Override with the **Session model** input. |
 | 15-minute charts | The only timeframe tested. |
 | Other charts below 60 minutes | Should run, but untested. The dashboard shows a warning. |
@@ -60,7 +69,9 @@ The logic was tested offline in Python on 15-minute bars: 20 symbols from seven 
 **Two gaps to know about:**
 
 - The Pine and Python versions have **not been compared signal by signal**, so the results above describe the Python version.
-- The Pine script compiles in TradingView's editor, but it has **not been run on a live chart**.
+- Both Pine scripts compile in TradingView's editor. The author has also checked both by hand on a few 15-minute charts, including alert values and the session-close marker, and run the strategy script in the Strategy Tester. Its results are not included.
+
+Later crypto test results are not included, because publication rights for that data have not been approved.
 
 The figures are not published because the rights to publish statistics based on that price data are unconfirmed. Method and limits: [docs/RESULTS.md](docs/RESULTS.md).
 
@@ -69,13 +80,14 @@ The figures are not published because the rights to publish statistics based on 
 Python 3.9 or later, with no packages to install.
 
 ```bash
-python -m unittest                   # about 30 seconds
-python -m tools.check_pine           # text checks on the Pine file
+python -m unittest                   # about 45 seconds
+python -m tools.check_pine           # text checks on the Pine files
 python -m research.render_example    # redraw the example chart
 python -m research.evaluate DATA_DIR --continuous crypto_fx
+python -m research.backtest FILE.csv    # test script, crypto bars only
 ```
 
-`evaluate` needs your own bars, because the market data used here can't be redistributed. See [docs/DATA_RIGHTS.md](docs/DATA_RIGHTS.md).
+`evaluate` and `backtest` need your own bars, because the market data used here can't be redistributed. See [docs/DATA_RIGHTS.md](docs/DATA_RIGHTS.md).
 
 ## Credits
 

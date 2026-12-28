@@ -5,7 +5,8 @@
 DATA_DIR holds one folder per group (exchange or asset class), each with one CSV
 per symbol: DATA_DIR/<group>/<symbol>.csv. No market data ships with this repo.
 
-Results are in R: profit or loss divided by the distance to the stop.
+Results are in R: profit or loss divided by the distance to the stop. Crypto price
+steps are not applied here; use research.backtest for crypto.
 """
 import argparse, pathlib, random, statistics as st
 from collections import defaultdict

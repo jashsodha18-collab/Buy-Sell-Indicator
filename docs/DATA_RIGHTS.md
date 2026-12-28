@@ -20,6 +20,7 @@ The script itself contains no market data. On a chart, it uses whatever TradingV
 | Price data | It came from Yahoo Finance, whose [help page](https://help.yahoo.com/kb/SLN2310.html) says its information must not be redistributed. |
 | Performance figures calculated from that data | Unconfirmed. Yahoo's [terms](https://legal.yahoo.com/us/en/yahoo/terms/otos/index.html) restrict automated collection and derivative works, and do not say how they treat statistics. |
 | Data download script | It collected data automatically, which those terms do not allow without permission. |
+| Binance price data, and any findings or settings derived from it | Publication rights have not been approved. |
 | TradingView screenshots | They would show exchange data under third-party terms. |
 
 ## Using your own data
