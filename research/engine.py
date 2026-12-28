@@ -170,7 +170,7 @@ P0 = dict(
     volLen=20, sweepLen=20, useVeto=True, chochWin=20,
     # risk
     swingLook=10, slBuf=0.25, minRiskAtr=0.60, maxRiskAtr=3.00,
-    rrR=(1.0, 1.5, 2.0, 3.0), rrT=(1.0, 2.0, 3.0, 4.0),
+    rrR1=1.0, rrT1=1.0,
     # session (FIX-N inputs)
     skipOpenBars=0, cutoffBars=4, flatAtEnd=True,
 )
@@ -449,7 +449,7 @@ def run(bars, P=None, sess="session", tick=None):
         if buyS or sellS:
             d = 1 if buyS else -1
             trendStrong = e > 0.35 and abs(slopeN) > p["slopeRef"]
-            rr = p["rrT"] if trendStrong else p["rrR"]
+            rr = p["rrT1"] if trendStrong else p["rrR1"]
             ent = C[i]
             if d == 1:
                 ref = L[i] if isna(curLo[i]) else curLo[i]
@@ -461,10 +461,10 @@ def run(bars, P=None, sess="session", tick=None):
                 raw = max(ref, H[i]) + a*p["slBuf"]
                 risk = max(a*p["minRiskAtr"], min(a*p["maxRiskAtr"], raw-ent))
                 stop = on_tick(ent, risk, tick)
-            tp = [on_tick(ent, d*risk*x, tick) for x in rr]
+            tp1 = on_tick(ent, d*risk*rr, tick)
             if tick: risk = abs(ent-stop)
             rec = dict(i=i, t=bars[i]["t"], dir=d, entry=ent, sl=stop, risk=risk,
-                       tp1=tp[0], tp2=tp[1], tp3=tp[2], tp4=tp[3],
+                       tp1=tp1,
                        score=bullScore if d == 1 else bearScore,
                        tB=tB if d == 1 else tR, sB=sB if d == 1 else sR,
                        mB=mB if d == 1 else mR, cB=cB if d == 1 else cR,

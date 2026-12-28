@@ -16,6 +16,12 @@
 //  - "Universal" means the session logic is portable across exchanges. It does
 //    not mean the signals are accurate on them.
 //
+//  LEVELS
+//  - Each setup has one entry, one stop-loss (SL) and one take-profit (TP1).
+//  - The stop sits beyond recent highs or lows plus a buffer, at most 3 ATR away by
+//    default. TP1 is the same distance as the stop by default.
+//  - On crypto, both are rounded to the symbol's price step.
+//
 //  WHEN A SIGNAL CONFIRMS
 //  - BUY / SELL markers, labels, levels and alerts require barstate.isconfirmed,
 //    so they appear when the bar closes, never during it.
@@ -25,7 +31,7 @@
 //    exchange calendar and can fire when the final bar of the session OPENS.
 //  - The dashboard is live and can change while a bar is forming.
 //
-//  The FIX-A ... FIX-O tags below mark defect repairs made during development.
+//  The FIX-A ... FIX-P tags below mark defect repairs made during development.
 //  Test method, results and known limits: docs/RESULTS.md in the project repo.
 //
 //  Credits: efficiency ratio and adaptive moving average after Perry J. Kaufman.
@@ -140,14 +146,8 @@ swingLook  = input.int(10, "Structural lookback for stop (bars)", minval = 3, ma
 slBuf      = input.float(0.25, "Volatility buffer beyond structure (ATR)", minval = 0.0, step = 0.05, group = gR)
 minRiskAtr = input.float(0.60, "Minimum risk (ATR)", minval = 0.1, step = 0.05, group = gR)
 maxRiskAtr = input.float(3.00, "Maximum risk (ATR)", minval = 0.5, step = 0.1, group = gR)
-rrR1 = input.float(1.0, "Range profile · RR 1", minval = 0.2, step = 0.1, group = gR)
-rrR2 = input.float(1.5, "Range profile · RR 2", minval = 0.2, step = 0.1, group = gR)
-rrR3 = input.float(2.0, "Range profile · RR 3", minval = 0.2, step = 0.1, group = gR)
-rrR4 = input.float(3.0, "Range profile · RR 4", minval = 0.2, step = 0.1, group = gR)
-rrT1 = input.float(1.0, "Trend profile · RR 1", minval = 0.2, step = 0.1, group = gR)
-rrT2 = input.float(2.0, "Trend profile · RR 2", minval = 0.2, step = 0.1, group = gR)
-rrT3 = input.float(3.0, "Trend profile · RR 3", minval = 0.2, step = 0.1, group = gR)
-rrT4 = input.float(4.0, "Trend profile · RR 4", minval = 0.2, step = 0.1, group = gR)
+rrR1 = input.float(1.0, "TP1 reward-to-risk · range profile", minval = 0.2, step = 0.1, group = gR)
+rrT1 = input.float(1.0, "TP1 reward-to-risk · trend profile", minval = 0.2, step = 0.1, group = gR)
 
 gD = "⑬ Display"
 showLevels = input.bool(true,  "Entry / SL / TP lines", group = gD)
@@ -756,19 +756,13 @@ f_levels(dir, entry) =>
         risk := r
         stop := f_px(entry, r)
     r1 = trendStrong ? rrT1 : rrR1
-    r2 = trendStrong ? rrT2 : rrR2
-    r3 = trendStrong ? rrT3 : rrR3
-    r4 = trendStrong ? rrT4 : rrR4
     s  = dir == 1 ? 1.0 : -1.0
-    [stop, f_px(entry, s * risk * r1), f_px(entry, s * risk * r2), f_px(entry, s * risk * r3), f_px(entry, s * risk * r4), risk]
+    [stop, f_px(entry, s * risk * r1), risk]
 
 // ════════════════════════════════════════════════════════════════════════════════
 // SECTION 16 — COMMIT
 // ════════════════════════════════════════════════════════════════════════════════
 
-var float actTP2  = na
-var float actTP3  = na
-var float actTP4  = na
 var float actRisk = na
 var float actScr  = na
 var bool  actTrend = false
@@ -785,7 +779,6 @@ f_lvl(px, cc, txt, sty) =>
         array.push(lbArr, lb)
 
 // Each setup draws 3 lines (entry, SL, TP1) and 4 labels (those plus BUY / SELL).
-// TP2 to TP4 are still calculated and sent in the alert, but are not drawn.
 f_prune() =>
     while array.size(lnArr) > maxSetups * 3
         line.delete(array.shift(lnArr))
@@ -793,7 +786,7 @@ f_prune() =>
         label.delete(array.shift(lbArr))
 
 sigDir = buyFinal ? 1 : sellFinal ? -1 : 0
-[st_, t1, t2, t3, t4, rk] = f_levels(sigDir == 0 ? 1 : sigDir, close)
+[st_, t1, rk] = f_levels(sigDir == 0 ? 1 : sigDir, close)
 
 if sigDir != 0
     dir = sigDir
@@ -801,9 +794,6 @@ if sigDir != 0
     actEntry := close
     actSL    := st_
     actTP1   := t1
-    actTP2   := t2
-    actTP3   := t3
-    actTP4   := t4
     actRisk  := rk
     actScr   := dir == 1 ? bullScore : bearScore
     actTrend := trendStrong
@@ -916,9 +906,6 @@ if buyFinal or sellFinal
          "\nEntry: " + str.tostring(actEntry, format.mintick) +
          "\nSL: "    + str.tostring(actSL,    format.mintick) +
          "\nTP1: "   + str.tostring(actTP1,   format.mintick) +
-         "\nTP2: "   + str.tostring(actTP2,   format.mintick) +
-         "\nTP3: "   + str.tostring(actTP3,   format.mintick) +
-         "\nTP4: "   + str.tostring(actTP4,   format.mintick) +
          "\nRisk/unit: " + str.tostring(actRisk, format.mintick) +
          "\nSession: " + (useSess ? (flatAtEnd ? "flatten at " + syminfo.prefix + " session close" : "no forced flatten") : "continuous symbol — no square-off")
     alert(msg, alert.freq_once_per_bar_close)

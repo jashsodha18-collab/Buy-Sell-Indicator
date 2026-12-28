@@ -6,7 +6,7 @@ from research.synthetic import bars
 LUNCH = ((9*60, 10), (12*60+30, 12))
 
 
-def key(s): return s["i"], s["dir"], round(s["entry"], 9), round(s["sl"], 9), round(s["tp4"], 9), round(s["score"], 9)
+def key(s): return s["i"], s["dir"], round(s["entry"], 9), round(s["sl"], 9), round(s["tp1"], 9), round(s["score"], 9)
 
 
 class ClosedBarBehaviour(unittest.TestCase):
@@ -64,7 +64,7 @@ class Crypto(unittest.TestCase):
             sigs = run(d, sess="continuous", tick=tick)
             self.assertGreater(len(sigs), 3)
             for s in sigs:
-                for k in ("sl", "tp1", "tp2", "tp3", "tp4"):
+                for k in ("sl", "tp1"):
                     n = (s[k]-s["entry"])/tick
                     self.assertAlmostEqual(n, round(n), places=3)
                     self.assertGreaterEqual(abs(round(n)), 1)
